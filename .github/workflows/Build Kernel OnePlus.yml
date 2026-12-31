@@ -65,6 +65,8 @@ on:
           - oneplus_pad_3_pro
           - oneplus_pad_4
           - oneplus_ace6_ultra
+          - oneplus_16
+          - oneplus_16_aosp
       SUSFS_CI:
         type: choice
         description: "SUSFS模块下载调用方向//SUSFS module branch"
@@ -142,6 +144,11 @@ on:
         description: "是否启用网络拥塞控制与管理机制(BBRv1+BBRv3+ECN)？//Enable network congestion control and management mechanism (BBRv1+BBRv3+ECN)?"
         required: true
         default: true
+      NOMOUNT:
+        type: boolean
+        description: "是否添加NoMount挂载元模块？//Add NoMount metamodule?"
+        required: true
+        default: false
       UNICODE_BYPASS:
         type: boolean
         description: "是否添加Unicode不可见字码点绕过读取漏洞修复？//Add patch for Unicode invisible code point read bypass vulnerability?"
@@ -208,7 +215,32 @@ jobs:
           git config --global user.name "Numbersf"
           git config --global user.email "263623064@qq.com"
           mkdir kernel_workspace && cd kernel_workspace
-          git clone https://github.com/Numbersf/Action-Build.git -b SukiSU-Ultra
+
+          UPSTREAM_REPO="Numbersf/Action-Build"
+          UPSTREAM_BRANCH="SukiSU-Nova"
+          SELF_REPO="${{ github.repository }}"
+          SELF_BRANCH="${{ github.ref_name }}"
+
+          USE_REPO="$UPSTREAM_REPO"
+          USE_BRANCH="$UPSTREAM_BRANCH"
+
+          if [ "${SELF_REPO,,}" != "${UPSTREAM_REPO,,}" ]; then
+            git clone --filter=blob:none --no-checkout "https://github.com/${SELF_REPO}.git" -b "$SELF_BRANCH" probe
+            cd probe
+            git remote add upstream "https://github.com/${UPSTREAM_REPO}.git"
+            git fetch --filter=blob:none upstream "$UPSTREAM_BRANCH"
+
+            AHEAD=$(git rev-list --no-merges --count "upstream/${UPSTREAM_BRANCH}..HEAD")
+            echo "fork 独有的非 Merge 提交数: $AHEAD"
+
+            if [ "$AHEAD" -gt 0 ]; then
+              USE_REPO="$SELF_REPO"
+              USE_BRANCH="$SELF_BRANCH"
+            fi
+            cd .. && rm -rf probe
+          fi
+          echo "使用仓库: $USE_REPO @ $USE_BRANCH"
+          git clone "https://github.com/${USE_REPO}.git" -b "$USE_BRANCH" Action-Build
 
       - name: Extract Manifest Info
         id: extract_info
@@ -343,6 +375,7 @@ jobs:
           echo "Selected LSM_BBG: ${{ github.event.inputs.LSM_BBG }}"
           echo "Selected NETFILTER: ${{ github.event.inputs.NETFILTER }}"
           echo "Selected CCM: ${{ github.event.inputs.CCM }}"
+          echo "Selected NOMOUNT: ${{ github.event.inputs.NOMOUNT }}"
           echo "Selected SUSFS_DEV: ${{ github.event.inputs.SUSFS_DEV }}"
           echo "Selected FAST_BUILD: ${{ github.event.inputs.FAST_BUILD }}"
           echo "Selected SCHED_HMBIRD: ${{ github.event.inputs.SCHED_HMBIRD }}"
@@ -399,7 +432,7 @@ jobs:
 
       - name: Install Dependencies
         run: |
-          export APT_PACKAGES="python3 git curl libelf-dev build-essential flex bison libssl-dev libncurses-dev liblz4-tool zlib1g-dev libxml2-utils rsync unzip gawk dos2unix kmod libdw-dev elfutils dwarves"
+          export APT_PACKAGES="python3 git curl libelf-dev build-essential flex bison libssl-dev libncurses-dev lz4 zlib1g-dev libxml2-utils rsync unzip gawk dos2unix kmod libdw-dev elfutils dwarves"
           bash "$GITHUB_WORKSPACE/kernel_workspace/Action-Build/scripts/cache_apt_pkgs.sh" ~/.apt-pkg-cache
 
       - name: Setup Kotlin
@@ -411,8 +444,8 @@ jobs:
 
       - name: Setup Ccache-ECS
         run: |
-         LIB_DIR="${GITHUB_WORKSPACE}/kernel_workspace/Action-Build/lib"
-         sudo cp -f "$LIB_DIR/ccache" /usr/bin/ccache && sudo chmod +x /usr/bin/ccache
+          LIB_DIR="${GITHUB_WORKSPACE}/kernel_workspace/Action-Build/lib"
+          sudo cp -f "$LIB_DIR/ccache" /usr/bin/ccache && sudo chmod +x /usr/bin/ccache
 
       - name: Restore Ccache
         if: ${{ github.event.inputs.BUILD_NOCACHE == 'false' }}
@@ -501,9 +534,10 @@ jobs:
         run: |
           cd kernel_workspace/kernel_platform
           # 获取内核 Android 版本号(KANDROID_VERSION)以及内核版本号(KERNEL_VERSION 2位)
+          KMI=""
           for f in ./common/build.config.constants ./common/build.config.common; do
             if [ -f "$f" ]; then
-              KMI=$(grep -m1 '^BRANCH=' "$f" | cut -d= -f2)
+              KMI=$(grep -m1 '^BRANCH=' "$f" | cut -d= -f2- | sed -E "s/^['\"]//; s/['\"]$//")
               [ -n "$KMI" ] && break
             fi
           done
@@ -552,29 +586,6 @@ jobs:
 
           # 内核版本的数字转换，仅前两位不包含 SUBLEVEL
           echo "KERNEL_SHORT_PATCH_VERSION=$(echo $NEW_VERSION | cut -d. -f1,2 | tr '.' '_')" >> $GITHUB_ENV
-
-      - name: Rust Version Handling
-        run: |
-          cd kernel_workspace/kernel_platform
-          # 从 build.config.constants 读取 RUSTC_VERSION
-          RUSTC_VERSION=""
-          if [[ -f ./common/build.config.constants ]]; then
-            RUSTC_VERSION=$(grep '^RUSTC_VERSION=' ./common/build.config.constants | cut -d'=' -f2 || true)
-          fi
-          if [[ -n "$RUSTC_VERSION" ]]; then
-            echo "✅ RUSTC_VERSION(原始)=$RUSTC_VERSION"
-            RUSTC_DIR_VERSION=$(echo "$RUSTC_VERSION" | grep -oE '^[0-9]+\.[0-9]+\.[0-9]+')
-            if [[ -z "$RUSTC_DIR_VERSION" ]]; then
-              RUSTC_DIR_VERSION="$RUSTC_VERSION"
-            fi
-            echo "✅ RUSTC_DIR_VERSION(用于目录匹配)=$RUSTC_DIR_VERSION"
-            echo "RUSTC_VERSION=$RUSTC_VERSION" >> $GITHUB_ENV
-            echo "RUSTC_DIR_VERSION=$RUSTC_DIR_VERSION" >> $GITHUB_ENV
-            echo "ENABLE_RUST=true" >> $GITHUB_ENV
-          else
-            echo "✅ RUSTC_VERSION 未找到，Rust 编译已禁用"
-            echo "ENABLE_RUST=false" >> $GITHUB_ENV
-          fi
 
       # 自定义内核后缀
       - name: Custom Kernel Suffix if set
@@ -654,7 +665,7 @@ jobs:
             chmod +x "$f"
           done
 
-      - name: Add SukiSU Ultra
+      - name: Add SukiSU Nova
         run: |
           cd kernel_workspace/kernel_platform
           KSU_META="${{ github.event.inputs.KSU_META }}"
@@ -672,8 +683,15 @@ jobs:
           [[ -n "$KSU_CUSTOM_TAG" ]] && echo "自定义版本标识: $KSU_CUSTOM_TAG" || echo "自定义版本标识: 未启用"
           [[ -n "$MANUAL_HASH" ]] && echo "手动指定 hash: $MANUAL_HASH" || echo "手动指定 hash: 未启用"
 
-          curl -LSs "https://raw.githubusercontent.com/SukiSU-Ultra/SukiSU-Ultra/${KSU_MANAGER_BRANCH}/kernel/setup.sh" | bash -s "$KSU_BUILTIN_BRANCH"
-          cd ./KernelSU
+          curl -LSs "https://raw.githubusercontent.com/SukiSU-Nova/SukiSU-Nova/${KSU_MANAGER_BRANCH}/kernel/setup.sh" | bash -s "$KSU_BUILTIN_BRANCH"
+          if [ -d common/drivers ]; then
+            DRV=common/drivers
+          else
+            DRV=drivers
+          fi
+          KSU_DIR=$(dirname "$(realpath "$DRV/kernelsu")")
+          echo "KSU_DIR=$KSU_DIR" >> "$GITHUB_ENV"
+          cd "$KSU_DIR"
 
           # 如果指定了手动 hash，就切换到该提交
           if [[ -n "$MANUAL_HASH" ]]; then
@@ -682,11 +700,7 @@ jobs:
             SHORT_HASH=${MANUAL_HASH:0:8}
           fi
 
-          KSU_VERSION_TAG=$(curl -fsSL https://api.github.com/repos/SukiSU-Ultra/SukiSU-Ultra/releases/latest \
-            | grep '"tag_name":' | sed -E 's/.*"v?([^"]+)".*/\1/')
-          if [[ -z "$KSU_VERSION_TAG" || "$(printf '%s\n' "$KSU_VERSION_TAG" "3.1.7" | sort -V | head -n1)" != "3.1.7" ]]; then
-            KSU_VERSION_TAG="3.1.7"
-          fi
+          KSU_VERSION_TAG=$(curl -fsSLI -o /dev/null -w '%{url_effective}' https://github.com/SukiSU-Nova/SukiSU-Nova/releases/latest | sed -E 's#.*/tag/v?##' | grep -E '^[0-9]+(\.[0-9]+)*$' || true); KSU_VERSION_TAG=$(printf '%s\n' "$KSU_VERSION_TAG" "3.0.0" | sort -V | tail -n1)
           echo "KSU_VERSION_TAG=$KSU_VERSION_TAG" >> $GITHUB_ENV
 
           GIT_HASH=$(git rev-parse --short HEAD)
@@ -707,8 +721,8 @@ jobs:
           ESC_VERSION_FULL=$(printf '%s' "$VERSION_FULL" | sed 's/[&|\\/]/\\&/g')
           ESC_KSU_VERSION_TAG=$(printf '%s' "$KSU_VERSION_TAG" | sed 's/[&|\\/]/\\&/g')
 
-          if grep -q '^KSU_VERSION_FULL := ' kernel/Makefile; then
-            sed -i "s|^KSU_VERSION_FULL := .*|KSU_VERSION_FULL := $ESC_VERSION_FULL|" kernel/Makefile
+          if grep -q '^KSU_VERSION_FULL := ' kernel/kbuild-config/version.mk; then
+            sed -i "s|^KSU_VERSION_FULL := .*|KSU_VERSION_FULL := $ESC_VERSION_FULL|" kernel/kbuild-config/version.mk
           else
             awk -v full="$VERSION_FULL" '
               /^REPO_OWNER :=/ && !done {
@@ -719,26 +733,21 @@ jobs:
                 next
               }
               { print }
-            ' kernel/Makefile > kernel/Makefile.tmp && mv kernel/Makefile.tmp kernel/Makefile
+            ' kernel/kbuild-config/version.mk > kernel/kbuild-config/version.mk.tmp && mv kernel/kbuild-config/version.mk.tmp kernel/kbuild-config/version.mk
           fi
 
-          if grep -q '^KSU_VERSION_API := ' kernel/Makefile; then
-            sed -i "s|^KSU_VERSION_API := .*|KSU_VERSION_API := $ESC_KSU_VERSION_TAG|" kernel/Makefile
+          if grep -q '^KSU_VERSION_API := ' kernel/kbuild-config/version.mk; then
+            sed -i "s|^KSU_VERSION_API := .*|KSU_VERSION_API := $ESC_KSU_VERSION_TAG|" kernel/kbuild-config/version.mk
           fi
 
-          KSU_VERSION=$(expr $(git rev-list --count "$KSU_MANAGER_BRANCH" 2>/dev/null || echo 13000) + 37185)
+          KSU_VERSION=$(expr $(git rev-list --count "$KSU_MANAGER_BRANCH" 2>/dev/null || echo 13000) + 30996)
           echo "KSUVER=$KSU_VERSION" >> $GITHUB_ENV
 
-          echo "::group::最终 Makefile 中版本信息及部分调试结果预览"
-          grep -nE '^(REPO_OWNER|REPO_NAME|REPO_BRANCH|KSU_VERSION_API|KSU_VERSION_FULL|VERSION_TAG|GIT_BIN|CURL_BIN)' kernel/Makefile
+          echo "::group::最终 version.mk 中版本信息及部分调试结果预览"
+          grep -nE '^(REPO_OWNER|REPO_NAME|REPO_BRANCH|KSU_VERSION_API|KSU_VERSION_FULL|VERSION_TAG|GIT_BIN|CURL_BIN)' kernel/kbuild-config/version.mk
           echo "::endgroup::"
 
-      - name: Apply Fake Patches
-        if: ${{ github.event.inputs.SUSFS_META != '-1' }}
-        run: |
-          kotlin "$GITHUB_WORKSPACE/kernel_workspace/Action-Build/scripts/PatchFakePatches.kts" apply "$GITHUB_WORKSPACE/kernel_workspace/kernel_platform/common"
-
-      - name: Apply Patches SukiSU Ultra
+      - name: Apply Patches SukiSU Nova
         env:
           FILE: ${{ github.event.inputs.FILE }}
         run: |
@@ -764,7 +773,7 @@ jobs:
           if [ "${{ github.event.inputs.LZ4_UPDATE }}" = "true" ]; then
             git clone https://github.com/Numbersf/lz4_oplus.git
           fi
-          git clone https://github.com/ShirkNeko/SukiSU_patch.git
+          git clone https://github.com/SukiSU-Nova/SukiSU_patch.git
           cd kernel_platform
           if [ "${{ github.event.inputs.SUSFS_META }}" != "-1" ]; then
             echo "正在拉取susfs补丁"
@@ -783,6 +792,10 @@ jobs:
 
           cd ./common
 
+          if [ "${{ github.event.inputs.SUSFS_META }}" != "-1" ]; then
+            kotlin "$GITHUB_WORKSPACE/kernel_workspace/Action-Build/scripts/SusfsCompat.kts" apply "$PWD"
+          fi
+
           if [ "$KMI" == "android13-5.15" ] && [ "$SUBLEVEL" -lt 123 ]; then
             echo "修复内核版本为5.15.0~5.15.123仅支持旧版C库造成的一些bug"
             cp "${GITHUB_WORKSPACE}/kernel_workspace/Action-Build/patches/fix_5.15.legacy" ./fix_5.15.legacy.patch
@@ -792,17 +805,42 @@ jobs:
 
           if [ "${{ github.event.inputs.SUSFS_META }}" != "-1" ]; then
             echo "正在打susfs补丁"
-            patch -p1 < 50_add_susfs_in_gki-${{ env.KANDROID_VERSION }}-${{ env.KERNEL_VERSION }}.patch || true
+            SUSFS_PATCH="50_add_susfs_in_gki-${{ env.KANDROID_VERSION }}-${{ env.KERNEL_VERSION }}.patch"
+
+            if [ "$KMI" = "android16-6.12" ]; then
+              kotlin "$GITHUB_WORKSPACE/kernel_workspace/Action-Build/scripts/SusfsCompat.kts" prepare-patch "$PWD" "$PWD/$SUSFS_PATCH"
+            fi
+
+            kotlin "$GITHUB_WORKSPACE/kernel_workspace/Action-Build/scripts/SusfsContext.kts" "$PWD" "$PWD/$SUSFS_PATCH"
+
+            if ! patch -p1 < "$SUSFS_PATCH"; then
+              echo "::warning::SUSFS patch encountered conflicts; attempting compatibility fixes"
+
+              # 修复较旧的 5.10/5.15 LTS 内核树在 vfs_statx() 中多了一个 vfs_getattr() ,导致 SUS_KSTAT 补丁块发生偏移
+              if [ -f fs/stat.c.rej ] &&
+                 grep -q '^+orig_flow:' fs/stat.c.rej &&
+                 grep -qF 'error = user_path_at(dfd, filename, lookup_flags, &path);' fs/stat.c &&
+                 patch -p1 < "$GITHUB_WORKSPACE/kernel_workspace/Action-Build/patches/susfs/stat_vfs_statx_lts.patch"; then
+                rm -f fs/stat.c.rej
+                echo "fs/stat.c: vfs_statx() adapted for the LTS error branch"
+              fi
+
+              # 修复 6.1.25 之前的 scripts/kallsyms.c 不包含 --lto-clang 对应的处理逻辑
+              if [ -f scripts/kallsyms.c.rej ] &&
+                 grep -q 'ksu-susfs-symbol-hide' scripts/kallsyms.c.rej &&
+                 ! grep -q 'lto-clang' scripts/kallsyms.c &&
+                 patch -p1 < "$GITHUB_WORKSPACE/kernel_workspace/Action-Build/patches/susfs/scripts_kallsyms_no_lto_clang.patch"; then
+                rm -f scripts/kallsyms.c.rej
+                echo "scripts/kallsyms.c: adapted for pre-lto-clang source"
+              fi
+            fi
+
+            kotlin "$GITHUB_WORKSPACE/kernel_workspace/Action-Build/scripts/SusfsCompat.kts" postfix "$PWD"
+            kotlin "$GITHUB_WORKSPACE/kernel_workspace/Action-Build/scripts/SusfsCompat.kts" revert "$PWD"
             echo "susfs_patch完成"
           fi
           source $REJ_CHECKER
           check_rejects .
-
-      - name: Revert and Postfix Fake Patches
-        if: ${{ github.event.inputs.SUSFS_META != '-1' }}
-        run: |
-          kotlin "$GITHUB_WORKSPACE/kernel_workspace/Action-Build/scripts/PatchFakePatches.kts" postfix "$GITHUB_WORKSPACE/kernel_workspace/kernel_platform/common"
-          kotlin "$GITHUB_WORKSPACE/kernel_workspace/Action-Build/scripts/PatchFakePatches.kts" revert "$GITHUB_WORKSPACE/kernel_workspace/kernel_platform/common"
 
       # OGKI转换GKI，无需修改 dtbo 开机
       - name: Apply Convert HMBIRD_OGKI to HMBIRD_GKI
@@ -994,183 +1032,156 @@ jobs:
           curl -LSs https://raw.githubusercontent.com/vc-teahouse/Baseband-guard/main/setup.sh | bash
           sed -i '/^config LSM$/,/^help$/{ /^[[:space:]]*default/ { /baseband_guard/! s/selinux/selinux,baseband_guard/ } }' ./security/Kconfig
 
+      - name: Apply NOMOUNT
+        if: ${{ github.event.inputs.NOMOUNT == 'true' }}
+        run: |
+          cd kernel_workspace/kernel_platform/common
+          echo "正在启用NOMOUNT元模块支持…"
+          curl -LSs https://raw.githubusercontent.com/maxsteeel/nomount/refs/heads/dev/kernel/setup.sh | bash -s dev
+
       # 配置信息，带*为附加项目，具有一定危险性和不确定性
       - name: Add Configuration Settings
         run: |
           cd kernel_workspace/kernel_platform/common
           CONFIG_FILE=./arch/arm64/configs/gki_defconfig
           MAKEFILE=./kernel/Makefile
+          source "$GITHUB_WORKSPACE/kernel_workspace/Action-Build/scripts/defconfig_utils.sh"
+          trap 'kcfg_inject_fake' EXIT
 
-          declare -a HIDE_CONFIGS=()
-
-          set_config() {
-            local val="$1"
-            local key="${val%%=*}"
-            if grep -qF "${key}=" "$CONFIG_FILE" || grep -qF "# ${key} is not set" "$CONFIG_FILE"; then
-              VAL="$val" awk -v key="$key" '
-                $0 == "# " key " is not set" || index($0, key "=") == 1 { print ENVIRON["VAL"]; next }
-                { print }
-              ' "$CONFIG_FILE" > "${CONFIG_FILE}.tmp" && mv "${CONFIG_FILE}.tmp" "$CONFIG_FILE" || rm -f "${CONFIG_FILE}.tmp"
-            else
-              printf '%s\n' "$val" >> "$CONFIG_FILE"
-            fi
-          }
-
-          set_hide_config() {
-            local val="$1"
-            local key="${val%%=*}"
-            set_config "$val"
-            HIDE_CONFIGS+=("$key")
-          }
-
-          inject_fake_config() {
-            [ "${#HIDE_CONFIGS[@]}" -eq 0 ] && return 0
-            local marker="# --- fake_config injector ---"
-            if ! grep -qF "$marker" "$MAKEFILE"; then
-              {
-                printf '\n%s\n' "$marker"
-                printf 'ifneq ($(strip $(CONFIG_FAKE_DISABLE)),)\n'
-                printf '$(obj)/config_data: $(KCONFIG_CONFIG) FORCE\n'
-                printf '\t$(Q)sed $(foreach opt,$(CONFIG_FAKE_DISABLE),-e '"'"'s|^$(opt)=.*|# $(opt) is not set|'"'"') $(KCONFIG_CONFIG) > $@\n'
-                printf 'endif\n'
-              } >> "$MAKEFILE"
-            fi
-            echo "CONFIG_FAKE_DISABLE=${HIDE_CONFIGS[*]}" >> "$GITHUB_ENV"
-          }
-          trap 'inject_fake_config' EXIT
-
-          # SukiSU Ultra配置
-          set_config "CONFIG_KSU=y"
+          # SukiSU Nova配置
+          kcfg_set "CONFIG_KSU=y"
 
           # KPM配置
           if [ "${{ github.event.inputs.KPM }}" = "KPM" ] || [ "${{ github.event.inputs.KPM }}" = "N/A" ]; then
-            set_config "CONFIG_KPM=y"
+            kcfg_set "CONFIG_KPM=y"
           fi
           if [ "${{ github.event.inputs.KPM }}" = "KPN" ]; then
-            set_config "CONFIG_KPM=n"
+            kcfg_set "CONFIG_KPM=n"
           fi
 
           # SUSFS配置
           if [ "${{ github.event.inputs.SUSFS_META }}" != "-1" ]; then
-            set_config "CONFIG_KSU_SUSFS=y"
-            set_config "CONFIG_KSU_SUSFS_SUS_PATH=y"
-            set_config "CONFIG_KSU_SUSFS_SUS_MAP=y"
-            set_config "CONFIG_KSU_SUSFS_SUS_MOUNT=y"
-            set_config "CONFIG_KSU_SUSFS_SUS_KSTAT=y"
-            set_config "CONFIG_KSU_SUSFS_SPOOF_UNAME=y"
-            set_config "CONFIG_KSU_SUSFS_ENABLE_LOG=y"
-            set_config "CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y"
-            set_config "CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y"
-            set_config "CONFIG_KSU_SUSFS_OPEN_REDIRECT=y"
+            kcfg_set "CONFIG_KSU_SUSFS=y"
+            kcfg_set "CONFIG_KSU_SUSFS_SUS_PATH=y"
+            kcfg_set "CONFIG_KSU_SUSFS_SUS_MAP=y"
+            kcfg_set "CONFIG_KSU_SUSFS_SUS_MOUNT=y"
+            kcfg_set "CONFIG_KSU_SUSFS_SUS_KSTAT=y"
+            kcfg_set "CONFIG_KSU_SUSFS_SPOOF_UNAME=y"
+            kcfg_set "CONFIG_KSU_SUSFS_ENABLE_LOG=y"
+            kcfg_set "CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y"
+            kcfg_set "CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y"
+            kcfg_set "CONFIG_KSU_SUSFS_OPEN_REDIRECT=y"
           else
-            set_config "CONFIG_KSU_SUSFS=n"
+            kcfg_set "CONFIG_KSU_SUSFS=n"
           fi
 
           # TMPFS配置*
-          set_config "CONFIG_TMPFS_XATTR=y"
-          set_config "CONFIG_TMPFS_POSIX_ACL=y"
+          kcfg_set "CONFIG_TMPFS_XATTR=y"
+          kcfg_set "CONFIG_TMPFS_POSIX_ACL=y"
 
           # BBR & ECN配置*
           if [ "${{ github.event.inputs.CCM }}" = "true" ]; then
-            set_hide_config "CONFIG_TCP_CONG_ADVANCED=y"
-            set_config "CONFIG_TCP_CONG_BBR=y"
+            kcfg_set_hidden "CONFIG_TCP_CONG_ADVANCED=y"
+            kcfg_set "CONFIG_TCP_CONG_BBR=y"
             if [ "$KMI" != "android16-6.12" ]; then
-              set_config "CONFIG_TCP_CONG_BBR3=y"
+              kcfg_set "CONFIG_TCP_CONG_BBR3=y"
             fi
-            set_config "CONFIG_NET_SCH_FQ=y"
-            set_config "CONFIG_TCP_CONG_BIC=n"
-            set_config "CONFIG_TCP_CONG_WESTWOOD=n"
-            set_config "CONFIG_TCP_CONG_HTCP=n"
-            set_config "CONFIG_IP_ECN=y"
-            set_config "CONFIG_TCP_ECN=y"
-            set_config "CONFIG_IPV6_ECN=y"
-            set_config "CONFIG_IP_NF_TARGET_ECN=y"
+            kcfg_set "CONFIG_NET_SCH_FQ=y"
+            kcfg_set "CONFIG_TCP_CONG_BIC=n"
+            kcfg_set "CONFIG_TCP_CONG_WESTWOOD=n"
+            kcfg_set "CONFIG_TCP_CONG_HTCP=n"
+            kcfg_set "CONFIG_IP_ECN=y"
+            kcfg_set "CONFIG_TCP_ECN=y"
+            kcfg_set "CONFIG_IPV6_ECN=y"
+            kcfg_set "CONFIG_IP_NF_TARGET_ECN=y"
           fi
 
           # Re-Kernel配置*
           if [ "${{ github.event.inputs.RE_KERNEL }}" = "true" ]; then
-            set_config "CONFIG_REKERNEL=y"
-            set_config "CONFIG_REKERNEL_NETWORK=y"
+            kcfg_set "CONFIG_REKERNEL=y"
+            kcfg_set "CONFIG_REKERNEL_NETWORK=y"
           fi
 
           # ZRAM配置*
           if [[ "${{ github.event.inputs.ZRAM }}" == 1* ]]; then
-            set_config "CONFIG_CRYPTO_LZ4HC=y"
-            set_config "CONFIG_CRYPTO_LZ4K=y"
-            set_config "CONFIG_CRYPTO_LZ4KD=y"
-            set_config "CONFIG_CRYPTO_842=y"
-            set_config "CONFIG_CRYPTO_LZ4K_OPLUS=y"
-            set_config "CONFIG_ZRAM_WRITEBACK=y"
+            kcfg_set "CONFIG_CRYPTO_LZ4HC=y"
+            kcfg_set "CONFIG_CRYPTO_LZ4K=y"
+            kcfg_set "CONFIG_CRYPTO_LZ4KD=y"
+            kcfg_set "CONFIG_CRYPTO_842=y"
+            kcfg_set "CONFIG_CRYPTO_LZ4K_OPLUS=y"
+            kcfg_set "CONFIG_ZRAM_WRITEBACK=y"
           fi
 
           # LSM配置*
           if [ "${{ github.event.inputs.LSM_BBG }}" = "true" ]; then
-            set_config "CONFIG_BBG=y"
+            kcfg_set "CONFIG_BBG=y"
           fi
 
           # DROID_SPACES配置*
           if [ "${{ github.event.inputs.DROID_SPACES }}" = "true" ]; then
-            set_config "CONFIG_NTSYNC=y"
-            set_config "CONFIG_SYSVIPC=y"
-            set_config "CONFIG_DEVTMPFS=y"
-            set_config "CONFIG_PID_NS=y"
-            set_config "CONFIG_IPC_NS=y"
-            set_config "CONFIG_USER_NS=y"
-            set_config "CONFIG_NAMESPACES=y"
-            set_config "CONFIG_POSIX_MQUEUE=y"
-            set_config "CONFIG_NETFILTER_XT_TARGET_REJECT=y"
-            set_config "CONFIG_NETFILTER_XT_TARGET_LOG=y"
-            set_config "CONFIG_NETFILTER_XT_MATCH_RECENT=y"
+            kcfg_set "CONFIG_NTSYNC=y"
+            kcfg_set "CONFIG_MACVLAN=y"
+            kcfg_set "CONFIG_SYSVIPC=y"
+            kcfg_set "CONFIG_DEVTMPFS=y"
+            kcfg_set "CONFIG_PID_NS=y"
+            kcfg_set "CONFIG_IPC_NS=y"
+            kcfg_set "CONFIG_USER_NS=y"
+            kcfg_set "CONFIG_NAMESPACES=y"
+            kcfg_set "CONFIG_POSIX_MQUEUE=y"
+            kcfg_set "CONFIG_NETFILTER_XT_TARGET_REJECT=y"
+            kcfg_set "CONFIG_NETFILTER_XT_TARGET_LOG=y"
+            kcfg_set "CONFIG_NETFILTER_XT_MATCH_RECENT=y"
           fi
 
           # IPSET & IPv6_NAT & TTL配置*
           if [ "${{ github.event.inputs.NETFILTER }}" = "true" ]; then
             if [[ "$KERNEL_VERSION" != "6.12" && "${CPU}" != mt* ]]; then
-              set_config "CONFIG_BPF_STREAM_PARSER=y"
+              kcfg_set "CONFIG_BPF_STREAM_PARSER=y"
             fi
-            set_config "CONFIG_NETFILTER_XT_MATCH_ADDRTYPE=y"
-            set_config "CONFIG_NETFILTER_XT_SET=y"
-            set_config "CONFIG_IP_SET=y"
-            set_config "CONFIG_IP_SET_MAX=65534"
-            set_config "CONFIG_IP_SET_BITMAP_IP=y"
-            set_config "CONFIG_IP_SET_BITMAP_IPMAC=y"
-            set_config "CONFIG_IP_SET_BITMAP_PORT=y"
-            set_config "CONFIG_IP_SET_HASH_IP=y"
-            set_config "CONFIG_IP_SET_HASH_IPMARK=y"
-            set_config "CONFIG_IP_SET_HASH_IPPORT=y"
-            set_config "CONFIG_IP_SET_HASH_IPPORTIP=y"
-            set_config "CONFIG_IP_SET_HASH_IPPORTNET=y"
-            set_config "CONFIG_IP_SET_HASH_IPMAC=y"
-            set_config "CONFIG_IP_SET_HASH_MAC=y"
-            set_config "CONFIG_IP_SET_HASH_NETPORTNET=y"
-            set_config "CONFIG_IP_SET_HASH_NET=y"
-            set_config "CONFIG_IP_SET_HASH_NETNET=y"
-            set_config "CONFIG_IP_SET_HASH_NETPORT=y"
-            set_config "CONFIG_IP_SET_HASH_NETIFACE=y"
-            set_config "CONFIG_IP_SET_LIST_SET=y"
-            set_hide_config "CONFIG_IP6_NF_NAT=y"
-            set_config "CONFIG_IP6_NF_TARGET_MASQUERADE=y"
-            set_config "CONFIG_NETFILTER_XT_TARGET_HL=y"
-            set_config "CONFIG_IP_NF_TARGET_TTL=y"
-            set_config "CONFIG_IP6_NF_TARGET_HL=y"
-            set_config "CONFIG_NETFILTER_XT_MATCH_HL=y"
-            set_config "CONFIG_IP_NF_MATCH_TTL=y"
-            set_config "CONFIG_IP6_NF_MATCH_HL=y"
-            set_config "CONFIG_IP_NF_MANGLE=y"
-            set_config "CONFIG_IP6_NF_MANGLE=y"
+            kcfg_set "CONFIG_NETFILTER_XT_MATCH_ADDRTYPE=y"
+            kcfg_set "CONFIG_NETFILTER_XT_SET=y"
+            kcfg_set "CONFIG_IP_SET=y"
+            kcfg_set "CONFIG_IP_SET_MAX=65534"
+            kcfg_set "CONFIG_IP_SET_BITMAP_IP=y"
+            kcfg_set "CONFIG_IP_SET_BITMAP_IPMAC=y"
+            kcfg_set "CONFIG_IP_SET_BITMAP_PORT=y"
+            kcfg_set "CONFIG_IP_SET_HASH_IP=y"
+            kcfg_set "CONFIG_IP_SET_HASH_IPMARK=y"
+            kcfg_set "CONFIG_IP_SET_HASH_IPPORT=y"
+            kcfg_set "CONFIG_IP_SET_HASH_IPPORTIP=y"
+            kcfg_set "CONFIG_IP_SET_HASH_IPPORTNET=y"
+            kcfg_set "CONFIG_IP_SET_HASH_IPMAC=y"
+            kcfg_set "CONFIG_IP_SET_HASH_MAC=y"
+            kcfg_set "CONFIG_IP_SET_HASH_NETPORTNET=y"
+            kcfg_set "CONFIG_IP_SET_HASH_NET=y"
+            kcfg_set "CONFIG_IP_SET_HASH_NETNET=y"
+            kcfg_set "CONFIG_IP_SET_HASH_NETPORT=y"
+            kcfg_set "CONFIG_IP_SET_HASH_NETIFACE=y"
+            kcfg_set "CONFIG_IP_SET_LIST_SET=y"
+            kcfg_set_hidden "CONFIG_IP6_NF_NAT=y"
+            kcfg_set "CONFIG_IP6_NF_TARGET_MASQUERADE=y"
+            kcfg_set "CONFIG_NETFILTER_XT_TARGET_HL=y"
+            kcfg_set "CONFIG_IP_NF_TARGET_TTL=y"
+            kcfg_set "CONFIG_IP6_NF_TARGET_HL=y"
+            kcfg_set "CONFIG_NETFILTER_XT_MATCH_HL=y"
+            kcfg_set "CONFIG_IP_NF_MATCH_TTL=y"
+            kcfg_set "CONFIG_IP6_NF_MATCH_HL=y"
+            kcfg_set "CONFIG_IP_NF_MANGLE=y"
+            kcfg_set "CONFIG_IP6_NF_MANGLE=y"
+          fi
+
+          # NoMount配置*
+          if [ "${{ github.event.inputs.NOMOUNT }}" = "true" ]; then
+            kcfg_set "CONFIG_NOMOUNT=y"
           fi
 
           # 构建依赖项调整及优化
           if [ "$KERNEL_VERSION" = "5.15" ] && [[ "$CPU" == mt* ]]; then
-            set_config "CONFIG_OPLUS_SYSTEM_KERNEL=y"
-            set_config "CONFIG_OPLUS_FEATURE_CMDLINE=m"
-            set_config "CONFIG_OPLUS_FEATURE_OPLUSBOOT=m"
-            set_config "CONFIG_OPLUS_FEATURE_BUILDVARIANT=m"
-            set_config "CONFIG_OPLUS_FEATURE_OPROJECT=m"
-          fi
-          if [[ "$ENABLE_RUST" == "true" ]]; then
-            set_config "CONFIG_RUST=y"
-            set_config "CONFIG_ANDROID_BINDER_IPC_RUST=m"
+            kcfg_set "CONFIG_OPLUS_SYSTEM_KERNEL=y"
+            kcfg_set "CONFIG_OPLUS_FEATURE_CMDLINE=m"
+            kcfg_set "CONFIG_OPLUS_FEATURE_OPLUSBOOT=m"
+            kcfg_set "CONFIG_OPLUS_FEATURE_BUILDVARIANT=m"
+            kcfg_set "CONFIG_OPLUS_FEATURE_OPROJECT=m"
           fi
 
       # Custom kernel build time, without adding #1 SMP PREEMPT 自定义内核构建时间，不要加入#1 SMP PREEMPT
@@ -1206,6 +1217,16 @@ jobs:
           echo "Disabling GPUEB for MTK kernel 5.10"
           sed -i '/obj-y.*gpueb/d' kernel_workspace/kernel-5.10/drivers/gpu/mediatek/Makefile
 
+      - name: Fix libbpf for new glibc
+        run: |
+          cd kernel_workspace/kernel_platform/common
+          f="./tools/lib/bpf/libbpf.c"
+          if [ -f "$f" ]; then
+            sed -i -E 's/(\bres = )strstr\(sym_name, "\.llvm\."\)/\1(char *)strstr(sym_name, ".llvm.")/' "$f"
+            sed -i -E 's/(\bnext_path = )strchr\(s, '"'"':'"'"'\)/\1(char *)strchr(s, '"'"':'"'"')/' "$f"
+            grep -nE '\(char \*\)(strstr|strchr)' "$f" || echo "✅ 匹配失败，当前云控ubuntu版本无需此操作"
+          fi
+
       - name: Build Kernel FAST
         if: ${{ github.event.inputs.FAST_BUILD == 'true' }}
         id: fast_build
@@ -1224,20 +1245,10 @@ jobs:
           CLANG_PREBUILT_NAME=$(basename "${CLANG_PREBUILT_NAME:-}")
           echo "✅ CLANG_PREBUILT_NAME=$CLANG_PREBUILT_NAME"
 
-          KERNEL_BUILD_TOOLS_PREBUILT_NAME=$(find "$GITHUB_WORKSPACE/kernel_workspace/kernel_platform" -maxdepth 1 -type d -name 'prebuilts*' -exec test -d '{}/kernel-build-tools' \; -print | head -1)
-          KERNEL_BUILD_TOOLS_PREBUILT_NAME=$(basename "${KERNEL_BUILD_TOOLS_PREBUILT_NAME:-}")
-          echo "✅ KERNEL_BUILD_TOOLS_PREBUILT_NAME=$KERNEL_BUILD_TOOLS_PREBUILT_NAME"
-
-          if [[ "$ENABLE_RUST" == "true" ]]; then
-            RUST_TOOLS_PREBUILT_NAME=$(find "$GITHUB_WORKSPACE/kernel_workspace/kernel_platform" -maxdepth 1 -type d -name 'prebuilts*' -exec test -d '{}/rust' \; -print | head -1)
-            RUST_TOOLS_PREBUILT_NAME=$(basename "${RUST_TOOLS_PREBUILT_NAME:-}")
-            echo "✅ RUST_TOOLS_PREBUILT_NAME=$RUST_TOOLS_PREBUILT_NAME"
-          fi
-
           # 从 build.config.common 读取 CLANG_PREBUILT_BIN，或者用递推路径 fallback
           CLANG_PREBUILT_BIN=""
           if [[ -f ./common/build.config.common ]]; then
-            CLANG_PREBUILT_BIN=$(grep '^CLANG_PREBUILT_BIN=' ./common/build.config.common | cut -d'=' -f2-)
+            CLANG_PREBUILT_BIN=$(grep -m1 '^CLANG_PREBUILT_BIN=' ./common/build.config.common | cut -d'=' -f2- | sed -E "s/^['\"]//; s/['\"]$//")
           fi
 
           if [[ -z "$CLANG_PREBUILT_BIN" ]]; then
@@ -1245,12 +1256,13 @@ jobs:
           fi
 
           # 优先尝试从 CLANG_PREBUILT_BIN 识别出 clang-r，再去掉 clang-，作为 CLANG_VERSION
+          CLANG_VERSION=""
           if [[ "$CLANG_PREBUILT_BIN" =~ clang-(r[0-9a-z]+) ]]; then
             CLANG_VERSION="${BASH_REMATCH[1]}"
           else
             # 如果未匹配到，尝试从 build.config.constants 提取
             if [[ -f ./common/build.config.constants ]]; then
-              CLANG_VERSION=$(grep '^CLANG_VERSION=' ./common/build.config.constants | cut -d'=' -f2 || true)
+              CLANG_VERSION=$(grep -m1 '^CLANG_VERSION=' ./common/build.config.constants | cut -d'=' -f2- | sed -E "s/^['\"]//; s/['\"]$//" || true)
             fi
           fi
 
@@ -1279,59 +1291,22 @@ jobs:
           elif [[ -d "$GITHUB_WORKSPACE/kernel_workspace/kernel_platform/clang-${CLANG_VERSION}/lib" ]]; then
             export LIBCLANG_PATH="$GITHUB_WORKSPACE/kernel_workspace/kernel_platform/clang-${CLANG_VERSION}/lib"
           else
-            export LIBCLANG_PATH="$(clang --print-resource-dir 2>/dev/null | sed 's|/lib/clang/.*||')/lib" 
+            export LIBCLANG_PATH="$(clang --print-resource-dir 2>/dev/null | sed 's|/lib/clang/.*||')/lib"
             echo "⚠️ LIBCLANG_PATH fallback to system: $LIBCLANG_PATH"
           fi
           echo "✅ LIBCLANG_PATH=$LIBCLANG_PATH"
           export PATH="/usr/lib/ccache:$PATH"
 
-          # BINDGEN 检测与 fallback
-          if [[ "$ENABLE_RUST" == "true" ]]; then
-            BINDGEN_BIN="$GITHUB_WORKSPACE/kernel_workspace/kernel_platform/$CLANG_PREBUILT_NAME/clang-tools/linux-x86/bin/bindgen"
-            if [ -x "$BINDGEN_BIN" ]; then
-              export BINDGEN="$BINDGEN_BIN"
-              echo "✅ bindgen exists: $BINDGEN_BIN"
-            else
-              echo "⚠️ prebuilts bindgen 未找到，fallback 到 cargo 安装 bindgen 0.69.5"
-              echo "::group::Install bindgen via cargo"
-              curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none
-              source "$HOME/.cargo/env"
-              cargo install bindgen-cli --version 0.69.5
-              echo "::endgroup::"
-              BINDGEN_BIN=$(which bindgen)
-              export BINDGEN="$BINDGEN_BIN"
-              echo "✅ BINDGEN_BIN (cargo): $BINDGEN_BIN"
-            fi
-          fi
-
-          # PAHOLE 检测与 fallback
-          PAHOLE_BIN="$GITHUB_WORKSPACE/kernel_workspace/kernel_platform/$KERNEL_BUILD_TOOLS_PREBUILT_NAME/kernel-build-tools/linux-x86/bin/pahole"
-          if [ ! -x "$PAHOLE_BIN" ]; then
-            PAHOLE_BIN="$(which pahole 2>/dev/null)"
-            [ -x "$PAHOLE_BIN" ] && echo "⚠️ pahole fallback to PATH: $PAHOLE_BIN"
-          fi
-          if [ -x "$PAHOLE_BIN" ]; then
-            echo "✅ pahole exists: $PAHOLE_BIN"
-          else
-            echo "❌ pahole 完全缺失，终止构建"
+          # Manifest-driven Toolchain Detection
+          TOOLCHAIN_SCRIPT="$GITHUB_WORKSPACE/kernel_workspace/Action-Build/scripts/detect-kernel-toolchain.py"
+          TOOLCHAIN_OUTPUT="$RUNNER_TEMP/toolchain.env"
+          if [[ ! -f "$TOOLCHAIN_SCRIPT" ]]; then
+            echo "❌ Toolchain detection script not found: $TOOLCHAIN_SCRIPT"
             exit 13
           fi
-
-          # RUSTC 检测与 fallback
-          if [[ "$ENABLE_RUST" == "true" ]]; then
-            RUSTC_BIN="$GITHUB_WORKSPACE/kernel_workspace/kernel_platform/$RUST_TOOLS_PREBUILT_NAME/rust/linux-x86/$RUSTC_DIR_VERSION/bin/rustc"
-            if [ ! -x "$RUSTC_BIN" ]; then
-              RUSTC_BIN="$(which rustc 2>/dev/null)"
-              [ -x "$RUSTC_BIN" ] && echo "⚠️ rustc fallback to PATH: $RUSTC_BIN"
-            fi
-            if [ -x "$RUSTC_BIN" ]; then
-              echo "✅ rustc exists: $RUSTC_BIN"
-              export RUSTC="$RUSTC_BIN"
-            else
-              echo "❌ rustc 完全缺失且 ENABLE_RUST=true，终止构建"
-              exit 13
-            fi
-          fi
+          python3 "$TOOLCHAIN_SCRIPT" --root "$GITHUB_WORKSPACE/kernel_workspace/kernel_platform" --output "$TOOLCHAIN_OUTPUT"
+          source "$TOOLCHAIN_OUTPUT"
+          cat "$TOOLCHAIN_OUTPUT" >> "$GITHUB_ENV"
 
           LD_WRAPPER=""
           if [ "${{ github.event.inputs.BUILD_NOCACHE }}" = "false" ] && [[ "$KERNEL_VERSION" == 5.* ]]; then
@@ -1385,7 +1360,7 @@ jobs:
           if [[ -n "$LD_WRAPPER" ]]; then
             MAKE_ARGS+=(LD="$LD_WRAPPER")
           else
-            MAKE_ARGS+=(LD=ld.lld)     
+            MAKE_ARGS+=(LD=ld.lld)
           fi
           if [[ "$USE_LLVM_IAS" == "true" ]]; then
             MAKE_ARGS+=(LLVM_IAS=1)
@@ -1417,8 +1392,7 @@ jobs:
             ./kernel_platform/oplus/bazel/oplus_modules_variant.sh ${{ env.CPUD }} ${{ env.BUILD_METHOD }}
             ./kernel_platform/build_with_bazel.py -t ${{ env.CPUD }} ${{ env.BUILD_METHOD }}
           else
-            LTO=thin SYSTEM_DLKM_RE_SIGN=0 BUILD_SYSTEM_DLKM=0 KMI_SYMBOL_LIST_STRICT_MODE=0 \
-            ./kernel_platform/oplus/build/oplus_build_kernel.sh ${{ env.CPUD }} ${{ env.BUILD_METHOD }}
+            LTO=thin SYSTEM_DLKM_RE_SIGN=0 BUILD_SYSTEM_DLKM=0 KMI_SYMBOL_LIST_STRICT_MODE=0 ./kernel_platform/oplus/build/oplus_build_kernel.sh ${{ env.CPUD }} ${{ env.BUILD_METHOD }}
           fi
 
       - name: Make AnyKernel3
@@ -1473,14 +1447,11 @@ jobs:
         if: ${{ github.event.inputs.SUSFS_CI == 'CI' && github.event.inputs.SUSFS_META != '-1' }}
         continue-on-error: true
         run: |
-          LATEST_RUN_ID=$(curl -s -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
-            "https://api.github.com/repos/sidex15/susfs4ksu-module/actions/runs?status=success&event=push" | \
-            jq -r '.workflow_runs[] | select(.head_branch == "v1.5.2+") | .id' | head -n 1)
+          LATEST_RUN_ID=$(curl -s -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" "https://api.github.com/repos/sidex15/susfs4ksu-module/actions/runs?status=success&event=push" | jq -r '.workflow_runs[] | select(.head_branch == "v1.5.2+") | .id' | head -n 1)
           if [ -z "$LATEST_RUN_ID" ]; then
             echo "No successful run found for branch v1.5.2+"
           else
-            ARTIFACT_URL=$(curl -s -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
-              "https://api.github.com/repos/sidex15/susfs4ksu-module/actions/runs/$LATEST_RUN_ID/artifacts" | jq -r '.artifacts[0].archive_download_url')
+            ARTIFACT_URL=$(curl -s -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" "https://api.github.com/repos/sidex15/susfs4ksu-module/actions/runs/$LATEST_RUN_ID/artifacts" | jq -r '.artifacts[0].archive_download_url')
             if [ -n "$ARTIFACT_URL" ]; then
               curl -L -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" -o ksu_module_susfs_1.5.2+_CI.zip "$ARTIFACT_URL"
               cp ksu_module_susfs_1.5.2+_CI.zip ./AnyKernel3/
@@ -1496,7 +1467,7 @@ jobs:
           wget -O ksu_module_susfs_1.5.2+_Release.zip https://github.com/sidex15/ksu_module_susfs/releases/latest/download/ksu_module_susfs_1.5.2+.zip
           cp ksu_module_susfs_1.5.2+_Release.zip ./AnyKernel3/
 
-      - name: Download Latest SukiSU-Ultra APK from CI
+      - name: Download Latest SukiSU-Nova APK from CI
         continue-on-error: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -1506,13 +1477,13 @@ jobs:
           echo "Using branch: $KSU_MANAGER_BRANCH"
           echo "Downloading artifact: $MANAGER_ARTIFACT"
 
-          run_id=$(gh api "repos/SukiSU-Ultra/SukiSU-Ultra/actions/workflows/build-manager.yml/runs?branch=$KSU_MANAGER_BRANCH&status=success&event=push&per_page=1" --jq '.workflow_runs[0].id' || echo "")
+          run_id=$(gh api "repos/SukiSU-Nova/SukiSU-Nova/actions/workflows/build-manager.yml/runs?branch=$KSU_MANAGER_BRANCH&status=success&event=push&per_page=1" --jq '.workflow_runs[0].id' || echo "")
 
           if [[ -z "$run_id" ]]; then
             echo "No successful workflow run found on branch $KSU_MANAGER_BRANCH. Skipping download."
             exit 0
           fi
-          artifact_url=$(gh api "repos/SukiSU-Ultra/SukiSU-Ultra/actions/runs/$run_id/artifacts" | jq -r ".artifacts[] | select(.name == \"$MANAGER_ARTIFACT\") | .archive_download_url" | head -n1)
+          artifact_url=$(gh api "repos/SukiSU-Nova/SukiSU-Nova/actions/runs/$run_id/artifacts" | jq -r ".artifacts[] | select(.name == \"$MANAGER_ARTIFACT\") | .archive_download_url" | head -n1)
 
           if [[ -z "$artifact_url" ]]; then
             echo "No artifact '$MANAGER_ARTIFACT' found in run $run_id. Skipping download."
@@ -1530,7 +1501,7 @@ jobs:
       - name: Upload AnyKernel3
         uses: actions/upload-artifact@v7
         with:
-          name: AnyKernel3_SukiSUUltra_${{ env.KSUVER }}_${{ steps.extract_info.outputs.value }}(${{ env.CKERNEL_VERSION }})${{ steps.suffix.outputs.value }}
+          name: AnyKernel3_SukiSUNova_${{ env.KSUVER }}_${{ steps.extract_info.outputs.value }}(${{ env.CKERNEL_VERSION }})${{ steps.suffix.outputs.value }}
           path: ./AnyKernel3/*
 
       - name: Extract and Process ZRAM Module
